@@ -23,13 +23,6 @@ _DMS_RE = re.compile(
 
 
 def dms_to_decimal(dms: str, *, ndigits: int | None = 6) -> float:
-    """
-    Wandelt DMS-Koordinaten (Grad/Minuten/Sekunden) in Dezimalgrad um.
-    Beispiel: 11°37'44N -> 11.628889
-
-    ndigits=6 entspricht der Vorgabe aus Challenge 1.
-    Wenn ndigits=None ist, wird nicht gerundet.
-    """
     m = _DMS_RE.match(dms)
     if not m:
         raise ValueError(f"Unsupported DMS format: {dms!r}")
@@ -40,18 +33,13 @@ def dms_to_decimal(dms: str, *, ndigits: int | None = 6) -> float:
     hem = m.group("hem").upper()
 
     value = abs(deg) + minutes / 60.0 + seconds / 3600.0
-    if hem in ("S", "W"):
-        value = -value
-    # Falls jemand einen negativen Gradwert mit N/E liefert, folgt das Vorzeichen
-    # trotzdem der Himmelsrichtung.
     value = -abs(value) if hem in ("S", "W") else abs(value)
+
     return round(value, ndigits) if ndigits is not None else value
 
 
 @dataclass(frozen=True)
 class Geodetic:
-    # Originalwerte aus der CSV:
-    # Breitengrad/Längengrad als DMS-Text, Höhe in Metern.
     lat_dms: str
     lon_dms: str
     alt_m: float
@@ -59,35 +47,36 @@ class Geodetic:
 
 @dataclass(frozen=True)
 class Ecef:
-    # ECEF-Koordinaten in Kilometern.
     x_km: float
     y_km: float
     z_km: float
 
 
+@dataclass(frozen=True)
+class Satellite:
+    name: str
+    ecef: Ecef
+
+
 def _round_half_up(value: float, ndigits: int) -> float:
-    # Klassische kaufmännische Rundung (0.5 wird aufgerundet).
-    q = Decimal("1").scaleb(-ndigits)  # 10**(-ndigits)
+    q = Decimal("1").scaleb(-ndigits)
     return float(Decimal(str(value)).quantize(q, rounding=ROUND_HALF_UP))
 
 
-def geodetic_to_ecef_wgs84(lat_deg: float, lon_deg: float, alt_m: float, *, round_to_m: int | None = 2) -> Ecef:
-    """
-    Wandelt geodätische Koordinaten (Lat/Lon/Höhe) in ECEF um (WGS84-Ellipsoid).
-
-    Wichtig für diese Aufgabenstellung:
-    1) ECEF wird in Metern berechnet.
-    2) X/Y/Z werden auf 2 Nachkommastellen (in Metern) gerundet.
-    3) Erst danach wird in Kilometer umgerechnet.
-    """
-    # WGS84 constants in meters
-    a = 6378137.0  # semi-major axis [m]
+def geodetic_to_ecef_wgs84(
+    lat_deg: float,
+    lon_deg: float,
+    alt_m: float,
+    *,
+    round_to_m: int | None = 2,
+) -> Ecef:
+    a = 6378137.0
     f = 1.0 / 298.257223563
     e2 = f * (2.0 - f)
 
     lat = math.radians(lat_deg)
     lon = math.radians(lon_deg)
-    h = alt_m  # [m]
+    h = alt_m
 
     sin_lat = math.sin(lat)
     cos_lat = math.cos(lat)
@@ -109,76 +98,148 @@ def geodetic_to_ecef_wgs84(lat_deg: float, lon_deg: float, alt_m: float, *, roun
 
 
 def _pick_field(row: dict[str, str], candidates: Iterable[str]) -> str:
-    # Sucht flexibel nach möglichen Spaltennamen (z.B. Lat oder Latitude).
     lower = {k.strip().lower(): k for k in row.keys()}
+
     for c in candidates:
         key = c.strip().lower()
         if key in lower:
             return row[lower[key]]
-    raise KeyError(f"Missing any of fields {list(candidates)} in CSV header: {list(row.keys())}")
+
+    raise KeyError(
+        f"Missing any of fields {list(candidates)} in CSV header: {list(row.keys())}"
+    )
 
 
 def read_debris_csv(path: Path) -> list[Geodetic]:
-    # Liest die Debris-CSV und normalisiert die Höhe auf Meter.
     with path.open("r", newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
+
         if not reader.fieldnames:
             raise ValueError("CSV has no header row.")
 
         header_lc = [h.strip().lower() for h in reader.fieldnames if h]
-        # Wenn die Spalte alt_km heißt, interpretieren wir die Werte als Kilometer.
-        altitude_in_km = any("alt_km" == h or h.endswith("_km") and "alt" in h for h in header_lc)
+        altitude_in_km = any(
+            "alt_km" == h or h.endswith("_km") and "alt" in h
+            for h in header_lc
+        )
 
         items: list[Geodetic] = []
+
         for row in reader:
             lat_raw = _pick_field(row, ["latitude", "lat"])
             lon_raw = _pick_field(row, ["longitude", "lon", "lng", "long"])
-            alt_raw = _pick_field(row, ["altitude", "alt_km", "alt", "height", "h", "msl"])
+            alt_raw = _pick_field(
+                row,
+                ["altitude", "alt_km", "alt", "height", "h", "msl"],
+            )
 
-            # Erlaubt sowohl Dezimalpunkt als auch Dezimalkomma.
-            alt_raw2 = alt_raw.strip().replace(",", ".")
-            alt_value = float(alt_raw2)
+            alt_value = float(alt_raw.strip().replace(",", "."))
             alt_m = alt_value * 1000.0 if altitude_in_km else alt_value
 
             items.append(Geodetic(lat_raw.strip(), lon_raw.strip(), alt_m))
 
     if not items:
         raise ValueError("CSV contains no data rows.")
+
     return items
 
 
+def read_satellite_csv(path: Path) -> list[Satellite]:
+    with path.open("r", newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+
+        satellites: list[Satellite] = []
+
+        for row in reader:
+            name = _pick_field(
+                row,
+                ["satelliteid", "satellite", "name", "id"]
+            )
+
+            x = float(
+                _pick_field(row, ["x_m", "x", "x_km"]).replace(",", ".")
+            ) / 1000.0
+
+            y = float(
+                _pick_field(row, ["y_m", "y", "y_km"]).replace(",", ".")
+            ) / 1000.0
+
+            z = float(
+                _pick_field(row, ["z_m", "z", "z_km"]).replace(",", ".")
+            ) / 1000.0
+
+            satellites.append(
+                Satellite(name, Ecef(x, y, z))
+            )
+
+    if not satellites:
+        raise ValueError("Satellite CSV contains no data rows.")
+
+    return satellites
+
+
 def challenge_one(positions: list[Geodetic]) -> float:
-    # Challenge 1:
-    # 1) Alle Lat in Dezimalgrad aufsummieren
-    # 2) Alle Lon in Dezimalgrad aufsummieren
-    # 3) Beide Summen multiplizieren
-    # (Das entspricht exakt der Aufgabenbeschreibung.)
     sum_lat = sum(dms_to_decimal(p.lat_dms, ndigits=6) for p in positions)
     sum_lon = sum(dms_to_decimal(p.lon_dms, ndigits=6) for p in positions)
+
     return sum_lat * sum_lon
 
 
 def challenge_two(positions: list[Geodetic]) -> float:
-    # Challenge 2:
-    # Schritt 1: Für jede Debris-Position Lat/Lon von DMS nach Dezimalgrad umrechnen.
-    # Schritt 2: Mit Lat/Lon/Höhe nach ECEF (X/Y/Z) umrechnen.
-    # Schritt 3: Alle X-, Y- und Z-Werte aufsummieren.
-    # Schritt 4: Gesamtsumme X+Y+Z zurückgeben.
     sum_x = 0.0
     sum_y = 0.0
     sum_z = 0.0
+
     for p in positions:
         lat = dms_to_decimal(p.lat_dms, ndigits=6)
         lon = dms_to_decimal(p.lon_dms, ndigits=6)
+
         e = geodetic_to_ecef_wgs84(lat, lon, p.alt_m, round_to_m=2)
+
         sum_x += e.x_km
         sum_y += e.y_km
         sum_z += e.z_km
+
     return sum_x + sum_y + sum_z
 
 
+def distance_km(a: Ecef, b: Ecef) -> float:
+    return math.sqrt(
+        (a.x_km - b.x_km) ** 2
+        + (a.y_km - b.y_km) ** 2
+        + (a.z_km - b.z_km) ** 2
+    )
+
+
+def challenge_three(
+    debris_positions: list[Geodetic],
+    satellites: list[Satellite],
+) -> tuple[int, float]:
+    total_distance_m = 0.0
+    dangerous_pairs = 0
+
+    debris_ecef: list[Ecef] = []
+
+    for p in debris_positions:
+        lat = dms_to_decimal(p.lat_dms, ndigits=6)
+        lon = dms_to_decimal(p.lon_dms, ndigits=6)
+
+        debris_ecef.append(
+            geodetic_to_ecef_wgs84(lat, lon, p.alt_m, round_to_m=2)
+        )
+
+    for satellite in satellites:
+        for debris in debris_ecef:
+            dist_km = distance_km(satellite.ecef, debris)
+
+            if dist_km <= 1.0:
+                dangerous_pairs += 1
+                total_distance_m += dist_km * 1000
+
+    return dangerous_pairs, total_distance_m
+
+
 def _self_test_dms() -> None:
-    # Mini-Selbsttest mit den Beispielwerten aus der Aufgabenstellung.
     tests = [
         ("11°37'44N", 11.628889),
         ("145°50'21W", -145.839167),
@@ -187,66 +248,69 @@ def _self_test_dms() -> None:
         ("120°45'30E", 120.758333),
         ("00°00'01N", 0.000278),
     ]
+
     for raw, expected in tests:
         got = dms_to_decimal(raw)
+
         if got != round(expected, 6):
-            raise AssertionError(f"DMS test failed for {raw}: got {got}, expected {round(expected,6)}")
+            raise AssertionError(
+                f"DMS test failed for {raw}: got {got}, expected {round(expected, 6)}"
+            )
 
 
 def main() -> int:
-    # ============================================================
-    # Schritt-für-Schritt-Ablauf des Programms:
-    #   Schritt 1: Eingabeparameter lesen (optional eigener CSV-Pfad)
-    #   Schritt 2: Optionalen Selbsttest für DMS-Umrechnung ausführen
-    #   Schritt 3: CSV-Datei prüfen und einlesen
-    #   Schritt 4: Challenge 1 und Challenge 2 berechnen
-    #   Schritt 5: Ergebnisse formatiert ausgeben
-    # ============================================================
-
-    # Schritt 1: CLI-Argumente (optional CSV-Pfad)
     parser = argparse.ArgumentParser(
-        description="Orbital Watch – Space Debris Alert (Challenge 1+2)"
+        description="Orbital Watch – Space Debris Alert"
     )
+
     parser.add_argument(
         "csv_path",
         nargs="?",
         default="space_debris_positions.csv",
-        help="Path to space_debris_positions.csv (default: ./space_debris_positions.csv)",
+        help="Path to space_debris_positions.csv",
     )
+
     parser.add_argument(
         "--no-self-test",
         action="store_true",
         help="Skip built-in DMS conversion self-test",
     )
+
     args = parser.parse_args()
 
-    # Schritt 2: Selbsttest (kann mit --no-self-test deaktiviert werden)
     if not args.no_self_test:
         _self_test_dms()
 
-    # Schritt 3: CSV-Datei prüfen/einlesen
-    # Standard: Datei "space_debris_positions.csv" im Projektordner.
-    path = Path(args.csv_path)
-    if not path.exists():
+    debris_path = Path(args.csv_path)
+
+    if not debris_path.exists():
         raise SystemExit(
-            f"CSV not found: {path}\n"
-            f"Put 'space_debris_positions.csv' next to main.py or pass a path argument."
+            f"CSV not found: {debris_path}\n"
+            f"Put 'space_debris_positions.csv' next to main.py."
         )
 
-    positions = read_debris_csv(path)
+    satellite_path = Path("satellite_positions.csv")
 
-    # Schritt 4: Beide Challenges berechnen
+    if not satellite_path.exists():
+        raise SystemExit(
+            f"CSV not found: {satellite_path}\n"
+            f"Put 'satellite_positions.csv' next to main.py."
+        )
+
+    positions = read_debris_csv(debris_path)
+    satellites = read_satellite_csv(satellite_path)
+
     c1 = challenge_one(positions)
     c2 = challenge_two(positions)
+    dangerous_pairs, total_distance_m = challenge_three(positions, satellites)
 
-    # Schritt 5: Ergebnisse ausgeben
-    # Ausgabe mit fester Darstellung:
-    # Challenge 1 -> 6 Nachkommastellen, Challenge 2 -> 5 Nachkommastellen.
     print(f"Challenge 1 result: {c1:.6f}")
     print(f"Challenge 2 result: {c2:.5f}")
+    print(f"Challenge 3 dangerous pairs: {dangerous_pairs}")
+    print(f"Challenge 3 total distance: {total_distance_m:.0f} m")
+
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
